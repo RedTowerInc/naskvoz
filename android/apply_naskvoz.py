@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Naskvoz Android 0.3.0: staged MIX and cached validation on GPL ByeByeDPI."""
+"""Naskvoz Android 0.4.0: YouTube-first MIX and cached validation on GPL ByeByeDPI."""
 from pathlib import Path
 import re
 root=Path("app")
@@ -10,8 +10,8 @@ def edit(p,old,new):
     p.write_text(s.replace(old,new,1))
 gradle=root/"build.gradle.kts"
 edit(gradle,'applicationId = "io.github.romanvht.byedpi"','applicationId = "io.github.redtowerinc.naskvoz"')
-edit(gradle,'versionCode = 1820','versionCode = 3')
-edit(gradle,'versionName = "1.8.2"','versionName = "0.3.0"')
+edit(gradle,'versionCode = 1820','versionCode = 4')
+edit(gradle,'versionName = "1.8.2"','versionName = "0.4.0"')
 for p in (root/"src/main/res").glob("values*/strings.xml"):
     s=p.read_text()
     s=re.sub(r'(<string name="app_name">).*?(</string>)',r'\1Насквозь\2',s)
@@ -56,7 +56,7 @@ edit(site,'connection.instanceFollowRedirects = true','''connection.instanceFoll
 edit(site,'val limit = if (declaredLength > 0) declaredLength else 1024L * 1024','val limit = if (strictTls) { if (declaredLength > 0) minOf(declaredLength, 65536L) else 65536L } else { if (declaredLength > 0) declaredLength else 1024L * 1024 }')
 edit(site,'if (declaredLength <= 0L || actualLength >= declaredLength) {','''val cdnProbe = url.host.endsWith(".googlevideo.com") && url.path == "/"
                 val strictOk = if (cdnProbe && responseCode in listOf(200, 204, 301, 302, 303, 307, 308, 400, 403, 404)) true
-                    else if (responseCode in listOf(301, 302, 303, 307, 308)) {
+                    else if (responseCode in listOf(301, 302, 303, 307, 308) && !url.host.endsWith("youtube.com")) {
                         val location = connection.getHeaderField("Location")
                         val redirect = runCatching { URL(url, location) }.getOrNull()
                         redirect?.protocol == "https" && (redirect.host == url.host ||
@@ -110,12 +110,12 @@ import kotlinx.coroutines.Dispatchers
 internal object NaskvozMix {
     data class Family(val name: String, val domains: String, val sites: List<String>)
     data class Candidate(val command: String, val latency: Long)
-    const val CACHE = "naskvoz_confirmed_mix_v3"
-    const val CACHE_SITES = "naskvoz_confirmed_sites_v3"
+    const val CACHE = "naskvoz_confirmed_mix_v4"
+    const val CACHE_SITES = "naskvoz_confirmed_sites_v4"
     const val CONTROL = "https://example.com/"
     val families = listOf(
         Family("YouTube", "youtube.com youtu.be youtubei.googleapis.com youtube.googleapis.com ytimg.com ggpht.com",
-            listOf("https://www.youtube.com/")),
+            listOf("https://www.youtube.com/", "https://www.youtube.com/watch?v=jNQXAC9IVRw")),
         Family("CDN", "googlevideo.com",
             listOf("https://redirector.googlevideo.com/")),
         Family("Discord", "discord.com discord.gg discordapp.com discordapp.net discord.media discordstatus.com",
@@ -127,10 +127,10 @@ internal object NaskvozMix {
     data class Selection(val command: String, val verifiedSites: List<String>)
     fun savedSites(context: Context): List<String> = context.getPreferences().getString(CACHE_SITES, "")
         .orEmpty().split("|").filter { it in allSites }
-    fun validSites(urls: List<String>): Boolean = families.filter { it.name != "CDN" }.any { f -> f.sites.all { it in urls } }
+    fun validSites(urls: List<String>): Boolean = families[0].sites.all { it in urls }
     fun label(urls: List<String>): String {
         val verified = families.filter { f -> f.sites.all { it in urls } }.joinToString(", ") { it.name }
-        return "Активен: $verified" + if (families[1].sites.all { it in urls }) " · CDN HTTPS" else " · CDN не проверен"
+        return "HTTPS: $verified" + if (families[1].sites.all { it in urls }) " · CDN HTTPS" else " · Видео не проверено"
     }
     private fun routeFor(family: Family, command: String): String =
         scoped(command, family.domains) + " --auto=none"
@@ -214,7 +214,7 @@ internal object NaskvozMix {
         val selected = mutableMapOf<String, String>()
         val rejected = mutableSetOf<Pair<String, String>>()
         val screened = mutableMapOf<String, StrategyResult>()
-        val searchProfiles = if (force) profiles else profiles.take(18)
+        val searchProfiles = profiles
         for ((batch, subset) in searchProfiles.chunked(6).withIndex()) {
             val pending = families.filter { it.name !in selected }
             if (pending.isEmpty()) break
@@ -241,26 +241,25 @@ internal object NaskvozMix {
                     rejected.add(family.name to original)
                 }
             }
-            if ("YouTube" in selected && "Discord" in selected) {
-                val command = mix(families.map { selected[it.name] ?: selected.getValue("YouTube") })
-                val urls = requiredSites + (if ("CDN" in selected) families[1].sites else emptyList()) + control
-                status("Контроль собранного MIX…")
-                if (scan(context, listOf(command), urls, 2, true).any { good(it, urls, 2) })
-                    return Selection(command, urls)
-                for ((name, cmd) in selected) rejected.add(name to cmd)
-                selected.clear()
+            if ("YouTube" in selected) {
+                val available = families.filter { it.name in selected }
+                val routes = families.mapNotNull { f ->
+                    val cmd = selected[f.name] ?: if (f.name == "CDN") selected["YouTube"] else null
+                    cmd?.let { scoped(it, f.domains) }
+                }.joinToString(" --auto=none ") + " --auto=none"
+                val urls = available.flatMap { it.sites } + control
+                status("Контроль YouTube и MIX…")
+                if (scan(context, listOf(routes), urls, 2, true).any { good(it, urls, 2) })
+                    return Selection(routes, urls)
+                // A bad optional route must not prevent a verified YouTube-only configuration.
+                val youtube = selected.getValue("YouTube")
+                val youtubeRoutes = scoped(youtube, families[0].domains + " googlevideo.com") + " --auto=none"
+                val youtubeUrls = families[0].sites + control
+                if (scan(context, listOf(youtubeRoutes), youtubeUrls, 2, true).any { good(it, youtubeUrls, 2) })
+                    return Selection(youtubeRoutes, youtubeUrls)
+                rejected.add("YouTube" to youtube)
+                selected.remove("YouTube")
             }
-        }
-        val available = families.filter { it.name != "CDN" && it.name in selected }
-        if (available.isNotEmpty()) {
-            val routes = families.mapNotNull { f ->
-                val cmd = selected[f.name] ?: if (f.name == "CDN") selected["YouTube"] else null
-                cmd?.let { scoped(it, f.domains) }
-            }.joinToString(" --auto=none ") + " --auto=none"
-            val urls = available.flatMap { it.sites } + control
-            status("Контроль частичного профиля…")
-            if (scan(context, listOf(routes), urls, 2, true).any { good(it, urls, 2) })
-                return Selection(routes, urls)
         }
         return null
     }
@@ -305,13 +304,14 @@ edit(main,'    private fun start() {','''    private fun autoStart(force: Boolea
                     putString("byedpi_mode", "vpn")
                     putString("byedpi_proxy_ip", "127.0.0.1")
                     putString("byedpi_proxy_port", "1080")
+                    putString("applist_type", "disable")
                 }
                 val selection = NaskvozMix.find(this@MainActivity, force) {
                     phase = it
                     binding.statusText.text = it
                 }
                 if (selection == null) {
-                    binding.statusText.text = if (force) "Нет подтверждённых профилей" else "Нет профиля. Удерживайте для полного поиска"
+                    binding.statusText.text = "YouTube: рабочий профиль не найден"
                     return@launch
                 }
                 prefs.edit(commit = true) {
@@ -352,6 +352,7 @@ edit(main,'    private fun start() {','''    private fun autoStart(force: Boolea
                     putString(NaskvozMix.CACHE_SITES, urls.joinToString("|"))
                 }
                 binding.statusText.text = NaskvozMix.label(urls)
+                Toast.makeText(this@MainActivity, NaskvozMix.label(urls) + ". Проверьте видео в YouTube.", Toast.LENGTH_LONG).show()
             } else {
                 ServiceManager.waitStop()
                 if (prefs.getString(NaskvozMix.CACHE, null) == command)
@@ -367,4 +368,16 @@ p=main.read_text()
 needle='ServiceManager.start(this, Mode.VPN)'
 assert p.count(needle)==2
 main.write_text(p.replace(needle,'startVerifiedVpn()'))
-print("Naskvoz Android 0.3 MIX patch applied")
+# Keep the verification label across activity resumes and service broadcasts.
+edit(main, 'binding.statusText.setText(R.string.vpn_connected)', '''val verified = NaskvozMix.savedSites(this)
+                        binding.statusText.text = if (NaskvozMix.validSites(verified) &&
+                            preferences.getString(NaskvozMix.CACHE, null) == preferences.getCmdArgs())
+                            NaskvozMix.label(verified) else "VPN запущен · YouTube не подтверждён"''')
+# Use the active network DNS rather than forcing a public resolver when available.
+edit(main, 'val prefs = getPreferences()\n        autoJob = lifecycleScope.launch {', '''val prefs = getPreferences()
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val dns = cm.getLinkProperties(cm.activeNetwork)?.dnsServers
+            ?.firstOrNull { it is java.net.Inet4Address }?.hostAddress
+        if (dns != null) prefs.edit(commit = true) { putString("dns_ip", dns) }
+        autoJob = lifecycleScope.launch {''')
+print("Naskvoz Android 0.4 MIX patch applied")

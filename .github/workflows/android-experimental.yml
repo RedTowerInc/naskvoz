@@ -26,6 +26,9 @@ jobs:
           cd upstream
           python3 ../android/apply_naskvoz.py
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+          log-accepted-android-sdk-licenses: 'false'
       - name: Install Android SDK components
         run: |
           sdkmanager "platforms;android-36" "cmake;3.22.1" "ndk;27.0.12077973"

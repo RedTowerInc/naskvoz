@@ -25,6 +25,7 @@ jobs:
           git -C upstream submodule update --init --recursive
           cd upstream
           python3 ../android/apply_naskvoz.py
+      - uses: android-actions/setup-android@v3
       - name: Install Android SDK components
         run: |
           sdkmanager "platforms;android-36" "cmake;3.22.1" "ndk;27.0.12077973"
@@ -38,8 +39,12 @@ jobs:
           sha256sum ../out/*.apk
           apksigner_path="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
           "$apksigner_path" verify --print-certs ../out/Naskvoz-Android-0.1.0-debug.apk
+      - name: Archive corresponding GPL source
+        run: |
+          mkdir -p out
+          tar --exclude=.git --exclude=.gradle --exclude=build --exclude=local.properties -czf out/Naskvoz-Android-source.tar.gz -C upstream .
       - uses: actions/upload-artifact@v4
         with:
           name: Naskvoz-Android-APK
-          path: out/*.apk
+          path: out/*
           if-no-files-found: error

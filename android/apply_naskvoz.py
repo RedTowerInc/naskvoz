@@ -90,6 +90,9 @@ internal class NaskvozTlsFactory(private val delegate: SSLSocketFactory, private
         configure(delegate.createSocket(host, port, local, localPort))
 }
 ''')
+# Fail fast on the first failed request in an all-or-nothing confirmation.
+edit(site, 'repeat(requestsCount) { attempt ->', 'for (attempt in 0 until requestsCount) {')
+edit(site, 'connection?.disconnect()\n            }\n        }', 'connection?.disconnect()\n            }\n            if (strictTls && requestsCount > 1 && responseCount <= attempt) break\n        }')
 # Single engine, host scopes on every strategy group; keep TCP only and direct fallback.
 (java/"utility/NaskvozMix.kt").write_text('''package io.github.romanvht.byedpi.utility
 
@@ -124,7 +127,11 @@ internal object NaskvozMix {
     data class Selection(val command: String, val verifiedSites: List<String>)
     fun savedSites(context: Context): List<String> = context.getPreferences().getString(CACHE_SITES, "")
         .orEmpty().split("|").filter { it in allSites }
-    fun validSites(urls: List<String>): Boolean = requiredSites.all { it in urls }
+    fun validSites(urls: List<String>): Boolean = families.filter { it.name != "CDN" }.any { f -> f.sites.all { it in urls } }
+    fun label(urls: List<String>): String {
+        val verified = families.filter { f -> f.sites.all { it in urls } }.joinToString(", ") { it.name }
+        return "Активен: $verified" + if (families[1].sites.all { it in urls }) " · CDN HTTPS" else " · CDN не проверен"
+    }
     private fun routeFor(family: Family, command: String): String =
         scoped(command, family.domains) + " --auto=none"
     private val allDomains = families.joinToString(" ") { it.domains }
@@ -207,10 +214,11 @@ internal object NaskvozMix {
         val selected = mutableMapOf<String, String>()
         val rejected = mutableSetOf<Pair<String, String>>()
         val screened = mutableMapOf<String, StrategyResult>()
-        for ((batch, subset) in profiles.chunked(6).withIndex()) {
+        val searchProfiles = if (force) profiles else profiles.take(18)
+        for ((batch, subset) in searchProfiles.chunked(6).withIndex()) {
             val pending = families.filter { it.name !in selected }
             if (pending.isEmpty()) break
-            status("Поиск: " + (batch * 6 + 1) + "–" + minOf((batch+1)*6, profiles.size) + "/" + profiles.size)
+            status("Поиск: " + (batch * 6 + 1) + "–" + minOf((batch+1)*6, searchProfiles.size) + "/" + searchProfiles.size)
             val source = subset.associateBy { scoped(it, allDomains) + " --auto=none" }
             val rows = scan(context, source.keys.toList(), pending.flatMap { it.sites }, 1)
             for (row in rows) source[row.command]?.let { screened[it] = row }
@@ -242,6 +250,17 @@ internal object NaskvozMix {
                 for ((name, cmd) in selected) rejected.add(name to cmd)
                 selected.clear()
             }
+        }
+        val available = families.filter { it.name != "CDN" && it.name in selected }
+        if (available.isNotEmpty()) {
+            val routes = families.mapNotNull { f ->
+                val cmd = selected[f.name] ?: if (f.name == "CDN") selected["YouTube"] else null
+                cmd?.let { scoped(it, f.domains) }
+            }.joinToString(" --auto=none ") + " --auto=none"
+            val urls = available.flatMap { it.sites } + control
+            status("Контроль частичного профиля…")
+            if (scan(context, listOf(routes), urls, 2, true).any { good(it, urls, 2) })
+                return Selection(routes, urls)
         }
         return null
     }
@@ -292,7 +311,7 @@ edit(main,'    private fun start() {','''    private fun autoStart(force: Boolea
                     binding.statusText.text = it
                 }
                 if (selection == null) {
-                    binding.statusText.text = "Подтверждённый MIX не найден"
+                    binding.statusText.text = if (force) "Нет подтверждённых профилей" else "Нет профиля. Удерживайте для полного поиска"
                     return@launch
                 }
                 prefs.edit(commit = true) {
@@ -332,8 +351,7 @@ edit(main,'    private fun start() {','''    private fun autoStart(force: Boolea
                     putString(NaskvozMix.CACHE, command)
                     putString(NaskvozMix.CACHE_SITES, urls.joinToString("|"))
                 }
-                binding.statusText.text = if (NaskvozMix.families[1].sites.all { it in urls })
-                    "MIX активен · HTTPS подтверждён" else "MIX активен · CDN не проверен"
+                binding.statusText.text = NaskvozMix.label(urls)
             } else {
                 ServiceManager.waitStop()
                 if (prefs.getString(NaskvozMix.CACHE, null) == command)

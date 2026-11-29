@@ -36,12 +36,12 @@ jobs:
         working-directory: upstream
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
           mkdir -p ../out
-          cp app/build/outputs/apk/debug/*universal*.apk ../out/Naskvoz-Android-0.1.0-debug.apk
+          cp app/build/outputs/apk/debug/*universal*.apk ../out/Naskvoz-Android-0.2.0-debug.apk
           sha256sum ../out/*.apk
           apksigner_path="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
-          "$apksigner_path" verify --print-certs ../out/Naskvoz-Android-0.1.0-debug.apk
+          "$apksigner_path" verify --print-certs ../out/Naskvoz-Android-0.2.0-debug.apk
       - name: Archive corresponding GPL source
         run: |
           mkdir -p out

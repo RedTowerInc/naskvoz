@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Naskvoz Android 0.4.0: YouTube-first MIX and cached validation on GPL ByeByeDPI."""
+"""Naskvoz Android 0.5.0: HTTP diagnostics and negotiated TLS screening and cached validation on GPL ByeByeDPI."""
 from pathlib import Path
 import re
 root=Path("app")
@@ -10,8 +10,8 @@ def edit(p,old,new):
     p.write_text(s.replace(old,new,1))
 gradle=root/"build.gradle.kts"
 edit(gradle,'applicationId = "io.github.romanvht.byedpi"','applicationId = "io.github.redtowerinc.naskvoz"')
-edit(gradle,'versionCode = 1820','versionCode = 4')
-edit(gradle,'versionName = "1.8.2"','versionName = "0.4.0"')
+edit(gradle,'versionCode = 1820','versionCode = 5')
+edit(gradle,'versionName = "1.8.2"','versionName = "0.5.0"')
 for p in (root/"src/main/res").glob("values*/strings.xml"):
     s=p.read_text()
     s=re.sub(r'(<string name="app_name">).*?(</string>)',r'\1Насквозь\2',s)
@@ -46,23 +46,31 @@ edit(site,'                        val successCount = checkSiteAccess(site, requ
 edit(site,'                            onSiteChecked?.invoke(site, successCount, requestsCount)','''                            onSiteChecked?.invoke(site, successCount, requestsCount)
                             onSiteMeasured?.invoke(site, successCount, requestsCount, elapsed)''')
 edit(site,'val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(proxyIp, proxyPort))','val proxy = if (proxyPort == 0) Proxy.NO_PROXY else Proxy(Proxy.Type.SOCKS, InetSocketAddress(proxyIp, proxyPort))')
-edit(site,'connection.instanceFollowRedirects = true','''connection.instanceFollowRedirects = !strictTls
+edit(site,'connection.instanceFollowRedirects = true','''connection.instanceFollowRedirects = true
                 if (strictTls && connection is javax.net.ssl.HttpsURLConnection) {
-                    val version = if (attempt % 2 == 0) "TLSv1.3" else "TLSv1.2"
-                    connection.sslSocketFactory = NaskvozTlsFactory(connection.sslSocketFactory, version)
+                    val version = if (requestsCount == 1) "negotiated" else if (attempt % 2 == 0) "TLSv1.3" else "TLSv1.2"
+                    if (version != "negotiated")
+                        connection.sslSocketFactory = NaskvozTlsFactory(connection.sslSocketFactory, version)
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+                    connection.setRequestProperty("Accept", "text/html,application/json,image/*,*/*;q=0.8")
+                    Log.i("SiteChecker", "TLS requested=$version for $site")
                     connection.setRequestProperty("Accept-Encoding", "identity")
                     connection.useCaches = false
                 }''')
 edit(site,'val limit = if (declaredLength > 0) declaredLength else 1024L * 1024','val limit = if (strictTls) { if (declaredLength > 0) minOf(declaredLength, 65536L) else 65536L } else { if (declaredLength > 0) declaredLength else 1024L * 1024 }')
 edit(site,'if (declaredLength <= 0L || actualLength >= declaredLength) {','''val cdnProbe = url.host.endsWith(".googlevideo.com") && url.path == "/"
-                val strictOk = if (cdnProbe && responseCode in listOf(200, 204, 301, 302, 303, 307, 308, 400, 403, 404)) true
-                    else if (responseCode in listOf(301, 302, 303, 307, 308) && !url.host.endsWith("youtube.com")) {
-                        val location = connection.getHeaderField("Location")
-                        val redirect = runCatching { URL(url, location) }.getOrNull()
-                        redirect?.protocol == "https" && (redirect.host == url.host ||
-                            redirect.host.endsWith(".youtube.com") || redirect.host == "consent.google.com")
-                    } else responseCode in 200..299 && (responseCode == 204 ||
-                        (actualLength > 0 && (declaredLength <= 0L || actualLength >= minOf(declaredLength, 65536L))))
+                val finalUrl = connection.url
+                val finalHost = finalUrl.host.lowercase()
+                val isYoutube = url.host == "www.youtube.com"
+                val expectedHost = if (isYoutube) finalHost == "youtube.com" || finalHost.endsWith(".youtube.com") && !finalHost.startsWith("consent.")
+                    else finalHost == url.host
+                val enough = responseCode == 204 || (actualLength > 0 &&
+                    (declaredLength <= 0L || actualLength >= minOf(declaredLength, 65536L)))
+                val strictOk = finalUrl.protocol == "https" && expectedHost &&
+                    (if (cdnProbe) responseCode in listOf(200, 204, 400, 403, 404)
+                    else responseCode in 200..299 && enough && (!isYoutube || actualLength >= 1024))
+                if (strictTls) Log.i("NaskvozProbe", "url=$site code=$responseCode finalHost=$finalHost type=" +
+                    connection.contentType + " declared=$declaredLength bytes=$actualLength ok=$strictOk")
                 if (if (strictTls) strictOk else declaredLength <= 0L || actualLength >= declaredLength) {''')
 (java/"utility/NaskvozTlsFactory.kt").write_text('''package io.github.romanvht.byedpi.utility
 
@@ -90,6 +98,12 @@ internal class NaskvozTlsFactory(private val delegate: SSLSocketFactory, private
         configure(delegate.createSocket(host, port, local, localPort))
 }
 ''')
+# Log response codes before reading bodies, including failures and redirects.
+edit(site, 'val responseCode = connection.responseCode', '''val responseCode = connection.responseCode
+                if (strictTls) Log.i("NaskvozProbe", "headers url=$site code=$responseCode finalHost=" +
+                    connection.url.host + " locationHost=" +
+                    runCatching { URL(connection.url, connection.getHeaderField("Location")).host }.getOrNull())''')
+edit(site, 'Log.e("SiteChecker", "Error accessing $site: ${e.message}")', 'Log.e("SiteChecker", "Error accessing $site: ${e.javaClass.simpleName}: ${e.message}")')
 # Fail fast on the first failed request in an all-or-nothing confirmation.
 edit(site, 'repeat(requestsCount) { attempt ->', 'for (attempt in 0 until requestsCount) {')
 edit(site, 'connection?.disconnect()\n            }\n        }', 'connection?.disconnect()\n            }\n            if (strictTls && requestsCount > 1 && responseCount <= attempt) break\n        }')
@@ -110,8 +124,8 @@ import kotlinx.coroutines.Dispatchers
 internal object NaskvozMix {
     data class Family(val name: String, val domains: String, val sites: List<String>)
     data class Candidate(val command: String, val latency: Long)
-    const val CACHE = "naskvoz_confirmed_mix_v4"
-    const val CACHE_SITES = "naskvoz_confirmed_sites_v4"
+    const val CACHE = "naskvoz_confirmed_mix_v5"
+    const val CACHE_SITES = "naskvoz_confirmed_sites_v5"
     const val CONTROL = "https://example.com/"
     val families = listOf(
         Family("YouTube", "youtube.com youtu.be youtubei.googleapis.com youtube.googleapis.com ytimg.com ggpht.com",
@@ -204,8 +218,8 @@ internal object NaskvozMix {
         }
         status("Контроль сети…")
         val direct = SiteCheckUtils("127.0.0.1", 0, true).checkSitesAsync(
-            listOf(CONTROL), 2, 5L, 1, false)
-        val control = if (direct.single().second == 2) listOf(CONTROL) else emptyList()
+            listOf(CONTROL) + families[0].sites, 2, 5L, 3, false)
+        val control = if (direct.firstOrNull { it.first == CONTROL }?.second == 2) listOf(CONTROL) else emptyList()
         val profiles = withContext(Dispatchers.IO) {
             context.assets.open("proxytest_strategies.list").bufferedReader().useLines { lines ->
                 lines.map { it.trim().replace("{sni}", "google.com") }.filter { it.isNotEmpty() }.distinct().toList()
@@ -380,4 +394,4 @@ edit(main, 'val prefs = getPreferences()\n        autoJob = lifecycleScope.launc
             ?.firstOrNull { it is java.net.Inet4Address }?.hostAddress
         if (dns != null) prefs.edit(commit = true) { putString("dns_ip", dns) }
         autoJob = lifecycleScope.launch {''')
-print("Naskvoz Android 0.4 MIX patch applied")
+print("Naskvoz Android 0.5 MIX patch applied")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Naskvoz Android 0.2.0: scoped MIX and cached validation on GPL ByeByeDPI."""
+"""Naskvoz Android 0.3.0: staged MIX and cached validation on GPL ByeByeDPI."""
 from pathlib import Path
 import re
 root=Path("app")
@@ -10,8 +10,8 @@ def edit(p,old,new):
     p.write_text(s.replace(old,new,1))
 gradle=root/"build.gradle.kts"
 edit(gradle,'applicationId = "io.github.romanvht.byedpi"','applicationId = "io.github.redtowerinc.naskvoz"')
-edit(gradle,'versionCode = 1820','versionCode = 2')
-edit(gradle,'versionName = "1.8.2"','versionName = "0.2.0"')
+edit(gradle,'versionCode = 1820','versionCode = 3')
+edit(gradle,'versionName = "1.8.2"','versionName = "0.3.0"')
 for p in (root/"src/main/res").glob("values*/strings.xml"):
     s=p.read_text()
     s=re.sub(r'(<string name="app_name">).*?(</string>)',r'\1Насквозь\2',s)
@@ -55,8 +55,13 @@ edit(site,'connection.instanceFollowRedirects = true','''connection.instanceFoll
                 }''')
 edit(site,'val limit = if (declaredLength > 0) declaredLength else 1024L * 1024','val limit = if (strictTls) { if (declaredLength > 0) minOf(declaredLength, 65536L) else 65536L } else { if (declaredLength > 0) declaredLength else 1024L * 1024 }')
 edit(site,'if (declaredLength <= 0L || actualLength >= declaredLength) {','''val cdnProbe = url.host.endsWith(".googlevideo.com") && url.path == "/"
-                val strictOk = if (cdnProbe && responseCode in listOf(400, 403, 404)) true
-                    else responseCode in 200..299 && (responseCode == 204 ||
+                val strictOk = if (cdnProbe && responseCode in listOf(200, 204, 301, 302, 303, 307, 308, 400, 403, 404)) true
+                    else if (responseCode in listOf(301, 302, 303, 307, 308)) {
+                        val location = connection.getHeaderField("Location")
+                        val redirect = runCatching { URL(url, location) }.getOrNull()
+                        redirect?.protocol == "https" && (redirect.host == url.host ||
+                            redirect.host.endsWith(".youtube.com") || redirect.host == "consent.google.com")
+                    } else responseCode in 200..299 && (responseCode == 204 ||
                         (actualLength > 0 && (declaredLength <= 0L || actualLength >= minOf(declaredLength, 65536L))))
                 if (if (strictTls) strictOk else declaredLength <= 0L || actualLength >= declaredLength) {''')
 (java/"utility/NaskvozTlsFactory.kt").write_text('''package io.github.romanvht.byedpi.utility
@@ -102,18 +107,26 @@ import kotlinx.coroutines.Dispatchers
 internal object NaskvozMix {
     data class Family(val name: String, val domains: String, val sites: List<String>)
     data class Candidate(val command: String, val latency: Long)
-    const val CACHE = "naskvoz_confirmed_mix_v2"
+    const val CACHE = "naskvoz_confirmed_mix_v3"
+    const val CACHE_SITES = "naskvoz_confirmed_sites_v3"
     const val CONTROL = "https://example.com/"
     val families = listOf(
         Family("YouTube", "youtube.com youtu.be youtubei.googleapis.com youtube.googleapis.com ytimg.com ggpht.com",
             listOf("https://www.youtube.com/")),
         Family("CDN", "googlevideo.com",
-            listOf("https://rr1---sn-4axm-n8vs.googlevideo.com/")),
+            listOf("https://redirector.googlevideo.com/")),
         Family("Discord", "discord.com discord.gg discordapp.com discordapp.net discord.media discordstatus.com",
             listOf("https://discord.com/api/v10/gateway", "https://cdn.discordapp.com/embed/avatars/0.png"))
     )
     val sites = families.flatMap { it.sites }
     val allSites = sites + CONTROL
+    val requiredSites = families.filter { it.name != "CDN" }.flatMap { it.sites }
+    data class Selection(val command: String, val verifiedSites: List<String>)
+    fun savedSites(context: Context): List<String> = context.getPreferences().getString(CACHE_SITES, "")
+        .orEmpty().split("|").filter { it in allSites }
+    fun validSites(urls: List<String>): Boolean = requiredSites.all { it in urls }
+    private fun routeFor(family: Family, command: String): String =
+        scoped(command, family.domains) + " --auto=none"
     private val allDomains = families.joinToString(" ") { it.domains }
 
     // Restrict every group, including upstream retry groups, to its own domains.
@@ -170,57 +183,65 @@ internal object NaskvozMix {
         }
     }
 
-    suspend fun find(context: Context, force: Boolean, status: (String) -> Unit): String? {
+    suspend fun find(context: Context, force: Boolean, status: (String) -> Unit): Selection? {
         require(Build.VERSION.SDK_INT >= 29) { "Для проверки TLS 1.3 нужен Android 10 или новее" }
         val prefs = context.getPreferences()
         if (!force) {
             val saved = prefs.getString(CACHE, null)
-            if (!saved.isNullOrBlank()) {
+            val urls = savedSites(context)
+            if (!saved.isNullOrBlank() && validSites(urls)) {
                 status("Проверка сохранённого MIX…")
-                if (scan(context, listOf(saved), allSites, 2, true).any { good(it, allSites, 2) })
-                    return saved
+                if (scan(context, listOf(saved), urls, 2, true).any { good(it, urls, 2) })
+                    return Selection(saved, urls)
             }
         }
-        status("Контрольная проверка сети…")
-        val control = SiteCheckUtils("127.0.0.1", 0, true).checkSitesAsync(
+        status("Контроль сети…")
+        val direct = SiteCheckUtils("127.0.0.1", 0, true).checkSitesAsync(
             listOf(CONTROL), 2, 5L, 1, false)
-        check(control.single().second == 2) { "Контрольный HTTPS-сайт недоступен" }
+        val control = if (direct.single().second == 2) listOf(CONTROL) else emptyList()
         val profiles = withContext(Dispatchers.IO) {
             context.assets.open("proxytest_strategies.list").bufferedReader().useLines { lines ->
                 lines.map { it.trim().replace("{sni}", "google.com") }.filter { it.isNotEmpty() }.distinct().toList()
             }
         }
+        val selected = mutableMapOf<String, String>()
+        val rejected = mutableSetOf<Pair<String, String>>()
         val screened = mutableMapOf<String, StrategyResult>()
-        val attempted = mutableSetOf<String>()
-        val phases = listOf(profiles.take(18), profiles.drop(18))
-        for ((phase, subset) in phases.withIndex()) {
-            status(if (phase == 0) "Быстрый поиск…" else "Расширенный поиск…")
-            val sourceByScoped = subset.associateBy { scoped(it, allDomains) + " --auto=none" }
-            val rows = scan(context, sourceByScoped.keys.toList(), sites, 1)
-            for (row in rows) {
-                sourceByScoped[row.command]?.let { screened[it] = row }
-            }
-            val choices = families.map { family ->
-                screened.entries.filter { good(it.value, family.sites, 1) }
-                    .map { entry ->
-                        Candidate(entry.key, entry.value.siteResults.filter { it.site in family.sites }
-                            .maxOf { it.elapsedMs })
-                    }.sortedWith(compareBy<Candidate> { it.latency }.thenBy { shellSplit(it.command).size })
-                    .take(if (phase == 0) 2 else 3)
-            }
-            if (choices.any { it.isEmpty() }) continue
-            val mixes = mutableListOf<Pair<Long, String>>()
-            for (a in choices[0]) for (b in choices[1]) for (c in choices[2]) {
-                val command = mix(listOf(a.command, b.command, c.command))
-                if (shellSplit(command).count { it.startsWith("-A") || it.startsWith("--auto=") } < 31 &&
-                    attempted.add(command)) {
-                    mixes.add((a.latency + b.latency + c.latency) to command)
+        for ((batch, subset) in profiles.chunked(6).withIndex()) {
+            val pending = families.filter { it.name !in selected }
+            if (pending.isEmpty()) break
+            status("Поиск: " + (batch * 6 + 1) + "–" + minOf((batch+1)*6, profiles.size) + "/" + profiles.size)
+            val source = subset.associateBy { scoped(it, allDomains) + " --auto=none" }
+            val rows = scan(context, source.keys.toList(), pending.flatMap { it.sites }, 1)
+            for (row in rows) source[row.command]?.let { screened[it] = row }
+            for (family in pending) {
+                val candidates = screened.entries.filter { good(it.value, family.sites, 1) && (family.name to it.key) !in rejected }
+                    .sortedWith(compareBy<Map.Entry<String, StrategyResult>> {
+                        it.value.siteResults.filter { site -> site.site in family.sites }.maxOf { site -> site.elapsedMs }
+                    }.thenBy { shellSplit(it.key).size })
+                    .take(2).map { it.key }
+                if (candidates.isEmpty()) continue
+                status("Подтверждение " + family.name + "…")
+                val lookup = candidates.associateBy { routeFor(family, it) }
+                val verified = scan(context, lookup.keys.toList(), family.sites, 6, true)
+                for (row in verified.filter { it.isCompleted }) {
+                    val original = lookup[row.command] ?: continue
+                    if (good(row, family.sites, 6)) {
+                        selected[family.name] = original
+                        break
+                    }
+                    rejected.add(family.name to original)
                 }
             }
-            status("Подтверждение MIX: TLS 1.2 / 1.3…")
-            val confirmed = scan(context, mixes.sortedBy { it.first }.map { it.second }, allSites, 6, true)
-                .firstOrNull { good(it, allSites, 6) }
-            if (confirmed != null) return confirmed.command
+            if ("YouTube" in selected && "Discord" in selected) {
+                val command = mix(families.map { selected[it.name] ?: selected.getValue("YouTube") })
+                val urls = requiredSites + (if ("CDN" in selected) families[1].sites else emptyList()) + control
+                status("Контроль собранного MIX…")
+                if (scan(context, listOf(command), urls, 2, true).any { good(it, urls, 2) })
+                    return Selection(command, urls)
+                for ((name, cmd) in selected) rejected.add(name to cmd)
+                selected.clear()
+            }
         }
         return null
     }
@@ -266,15 +287,18 @@ edit(main,'    private fun start() {','''    private fun autoStart(force: Boolea
                     putString("byedpi_proxy_ip", "127.0.0.1")
                     putString("byedpi_proxy_port", "1080")
                 }
-                val command = NaskvozMix.find(this@MainActivity, force) {
+                val selection = NaskvozMix.find(this@MainActivity, force) {
                     phase = it
                     binding.statusText.text = it
                 }
-                if (command == null) {
+                if (selection == null) {
                     binding.statusText.text = "Подтверждённый MIX не найден"
                     return@launch
                 }
-                prefs.edit(commit = true) { putString("byedpi_cmd_args", command) }
+                prefs.edit(commit = true) {
+                    putString("byedpi_cmd_args", selection.command)
+                    putString("naskvoz_pending_sites", selection.verifiedSites.joinToString("|"))
+                }
                 updateStrategyButton()
                 binding.statusText.text = "MIX подтверждён. Запуск…"
                 start()
@@ -300,11 +324,16 @@ edit(main,'    private fun start() {','''    private fun autoStart(force: Boolea
                 return@launch
             }
             binding.statusText.text = "Контроль MIX…"
+            val urls = prefs.getString("naskvoz_pending_sites", "").orEmpty().split("|").filter { it in NaskvozMix.allSites }
             val results = SiteCheckUtils("127.0.0.1", 1080, true).checkSitesAsync(
-                NaskvozMix.allSites, 2, 5L, 5, false)
-            if (results.all { it.second == 2 } && appStatus.first == AppStatus.Running) {
-                prefs.edit(commit = true) { putString(NaskvozMix.CACHE, command) }
-                binding.statusText.text = "MIX активен · HTTPS подтверждён"
+                urls, 2, 5L, 5, false)
+            if (NaskvozMix.validSites(urls) && results.all { it.second == 2 } && appStatus.first == AppStatus.Running) {
+                prefs.edit(commit = true) {
+                    putString(NaskvozMix.CACHE, command)
+                    putString(NaskvozMix.CACHE_SITES, urls.joinToString("|"))
+                }
+                binding.statusText.text = if (NaskvozMix.families[1].sites.all { it in urls })
+                    "MIX активен · HTTPS подтверждён" else "MIX активен · CDN не проверен"
             } else {
                 ServiceManager.waitStop()
                 if (prefs.getString(NaskvozMix.CACHE, null) == command)
@@ -320,4 +349,4 @@ p=main.read_text()
 needle='ServiceManager.start(this, Mode.VPN)'
 assert p.count(needle)==2
 main.write_text(p.replace(needle,'startVerifiedVpn()'))
-print("Naskvoz Android 0.2 MIX patch applied")
+print("Naskvoz Android 0.3 MIX patch applied")
